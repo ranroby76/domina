@@ -93,10 +93,16 @@ private:
     std::vector<Learnable> learnables;
     juce::Component*       dropHighlight = nullptr;
 
+    // EVERY ATTACHMENT IS DECLARED AFTER THE CONTROL IT IS ATTACHED TO. Members
+    // are destroyed in reverse order, and an attachment's destructor calls
+    // removeListener() on its control - so an attachment declared first touches
+    // a control that has already been freed. holdAttach and channelAttach were
+    // both the wrong way round, which crashed FL Studio on macOS every time the
+    // plugin window was closed.
     juce::ComboBox snapBox, idiomBox;
     std::unique_ptr<ComboAttach> snapAttach, idiomAttach;
-    std::unique_ptr<SliderAttach> channelAttach;
     juce::Slider channelSlider;
+    std::unique_ptr<SliderAttach> channelAttach;
 
     juce::ToggleButton velRandButton { "RANDOM VELOCITY" };
     juce::Slider velDownSlider, velUpSlider;
@@ -112,7 +118,7 @@ private:
 
     juce::TextButton muteButton    { "MUTE OUT" };
     juce::TextButton muteArpButton { "MUTE ARP" };
-    std::unique_ptr<ButtonAttach> muteAttach, muteArpAttach, holdAttach;
+    std::unique_ptr<ButtonAttach> muteAttach, muteArpAttach;
 
     Knob bars, octaves, complexity, originality;
     Knob w16, w8, w4, rest, gateMin, gateMax;
@@ -123,6 +129,7 @@ private:
 
     VirtualKeyboard  keyboard { proc.keyboardState, lnf };
     juce::TextButton holdButton  { "HOLD" };
+    std::unique_ptr<ButtonAttach> holdAttach;     // after holdButton, see above
     juce::TextButton guideButton { "GUIDE" };
     juce::TextButton saveButton  { "SAVE" };
     juce::TextButton loadButton  { "LOAD" };
