@@ -1,0 +1,178 @@
+# D:\workspace\domina vsti\.github\workflows\build_linux.yml
+#
+# Domina for Linux (x86_64 and aarch64): Domina.vst3 and Domina.clap, built on Ubuntu 24.04 and packed
+# as a .tar.gz with a README naming where each goes and the packages it needs (read from the plugin
+# itself, below).
+#
+# Zodiak's and Jay's build_linux.yml with Domina's names and README.
+
+name: Build Linux
+
+on:
+  push:
+    branches: [ main, master, ranroby76/supabase ]
+  pull_request:
+    branches: [ main, master, ranroby76/supabase ]
+  workflow_dispatch:
+
+env:
+  PLUGIN_NAME: "Domina"
+  # JUCE 9.0.7, the release Domina is built with on Windows. Pinned, not a branch.
+  JUCE_VERSION: "9.0.7"
+
+jobs:
+  build_linux:
+    name: Build Linux ${{ matrix.arch }} VST3 + CLAP
+    runs-on: ${{ matrix.runner }}
+
+    # Built natively on each kind of machine: Intel/AMD (x86_64) and ARM (aarch64). An ARM DAW
+    # loads ARM plugins only.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # The version comes from CMakeLists.txt's project() line, so it is written in one place only.
+      - name: Read Version
+        run: |
+          VERSION=$(sed -n 's/^project(Domina VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          test -n "$VERSION" || { echo "::error::no version in CMakeLists.txt"; exit 1; }
+          echo "PLUGIN_VERSION=$VERSION" >> $GITHUB_ENV
+
+      # JUCE's Linux needs (JUCE/docs/Linux Dependencies.md): ALSA, JACK, X11 with XInput2
+      # (libxi-dev, which JUCE 9's juce_gui_basics includes), FreeType, fontconfig, EGL, GL.
+      # No WebKit and no curl: Domina is built without either.
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake pkg-config \
+            libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxi-dev \
+            libegl-dev libglu1-mesa-dev mesa-common-dev ladspa-sdk
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.7
+
+      - name: Clone JUCE
+        run: |
+          git clone --depth 1 --branch ${{ env.JUCE_VERSION }} https://github.com/juce-framework/JUCE.git libs/JUCE
+          echo "JUCE ${{ env.JUCE_VERSION }} -> libs/JUCE"
+
+      # --recursive: clap and clap-helpers are its submodules, and without them CMakeLists.txt
+      # leaves the CLAP out.
+      - name: Clone clap-juce-extensions
+        run: |
+          git clone --depth 1 --recursive --shallow-submodules https://github.com/free-audio/clap-juce-extensions.git libs/CLAP_Extensions
+          git -C libs/CLAP_Extensions log -1 --format="clap-juce-extensions %H (%cs)"
+
+      # DOMINA_TRACE is ON by default for development; a release never writes the trace.
+      - name: Configure CMake
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DDOMINA_TRACE=OFF \
+            -DJUCE_DIR="${{ github.workspace }}/libs/JUCE" \
+            -DCLAP_EXT_DIR="${{ github.workspace }}/libs/CLAP_Extensions"
+
+      - name: Build
+        run: cmake --build build --config Release --parallel --target Domina_VST3 Domina_CLAP
+
+      # Found by name; every library each one needs must be on the machine (one that isn't means
+      # a broken build), and each must load and export its format's entry point.
+      - name: Verify Builds
+        id: find_plugins
+        run: |
+          VST3_PATH=$(find build -type d -name "${PLUGIN_NAME}.vst3" -path "*_artefacts*" | head -1)
+          CLAP_PATH=$(find build -type f -name "${PLUGIN_NAME}.clap" -path "*_artefacts*" | head -1)
+
+          if [ -z "$VST3_PATH" ] || [ -z "$CLAP_PATH" ]; then
+            echo "::error::VST3 ($VST3_PATH) or CLAP ($CLAP_PATH) NOT found"
+            find build -maxdepth 5 -path "*_artefacts*" | head -40
+            exit 1
+          fi
+
+          VST3_SO=$(find "$VST3_PATH" -name "*.so" | head -1)
+          echo "VST3: $VST3_PATH ($VST3_SO)"
+          echo "CLAP: $CLAP_PATH"
+          file "$VST3_SO" "$CLAP_PATH"
+
+          for so in "$VST3_SO" "$CLAP_PATH"; do
+            if ldd "$so" | grep "not found"; then
+              echo "::error::$so needs libraries that aren't there"
+              exit 1
+            fi
+          done
+
+          python3 - "$VST3_SO" GetPluginFactory "$CLAP_PATH" clap_entry << 'PY'
+          import ctypes, os, sys
+          for path, symbol in zip(sys.argv[1::2], sys.argv[2::2]):
+              ctypes.c_void_p.in_dll(ctypes.CDLL(os.path.abspath(path)), symbol)
+              print("loads, exports", symbol + ":", path)
+          sys.stdout.flush()
+          os._exit(0)
+          PY
+
+          echo "VST3_PATH=$VST3_PATH" >> $GITHUB_OUTPUT
+          echo "VST3_SO=$VST3_SO"     >> $GITHUB_OUTPUT
+          echo "CLAP_PATH=$CLAP_PATH" >> $GITHUB_OUTPUT
+
+      - name: Package
+        env:
+          VST3_PATH: ${{ steps.find_plugins.outputs.VST3_PATH }}
+          VST3_SO: ${{ steps.find_plugins.outputs.VST3_SO }}
+          CLAP_PATH: ${{ steps.find_plugins.outputs.CLAP_PATH }}
+        run: |
+          PACKAGE="${PLUGIN_NAME}-Linux-${{ matrix.arch }}-v${PLUGIN_VERSION}"
+          mkdir -p "$PACKAGE/VST3" "$PACKAGE/CLAP"
+          cp -R "$VST3_PATH" "$PACKAGE/VST3/"
+          cp "$CLAP_PATH" "$PACKAGE/CLAP/"
+
+          # The packages its libraries come from (Ubuntu 24.04's names), for the README.
+          PACKAGES=$(ldd "$VST3_SO" | awk '/=> \// {print $3}' \
+                     | xargs -r -n1 dpkg -S 2>/dev/null | cut -d: -f1 | sort -u | tr '\n' ' ')
+
+          cat > "$PACKAGE/README.txt" << README
+          Domina ${PLUGIN_VERSION} for Linux (${{ matrix.arch }}) - Fanan
+          =============================================
+
+          Domina, the seeded MIDI arpeggiator. It loads as an instrument and sends MIDI, not
+          sound: route its MIDI output to the instrument you want it to play.
+
+          Built on Ubuntu 24.04.
+
+          1. Copy each plugin to its folder:
+
+               VST3/Domina.vst3  ->  ~/.vst3/
+               CLAP/Domina.clap  ->  ~/.clap/
+
+             (or /usr/lib/vst3 and /usr/lib/clap for every user), then restart your DAW.
+
+          2. Install what it runs on, if your DAW doesn't have it already (Ubuntu 24.04 / Debian
+             names):
+
+               sudo apt install ${PACKAGES}
+
+          Domina keeps your patches in ~/Documents/Fanan/Domina/Patches and its settings in
+          ~/.config/Fanan.
+          README
+
+          tar -czf "${PACKAGE}.tar.gz" "$PACKAGE"
+          ls -lh "${PACKAGE}.tar.gz"
+          cat "$PACKAGE/README.txt"
+
+      - name: Upload Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PLUGIN_NAME }}-Linux-${{ matrix.arch }}-v${{ env.PLUGIN_VERSION }}
+          path: ${{ env.PLUGIN_NAME }}-Linux-${{ matrix.arch }}-v*.tar.gz
+          if-no-files-found: error
